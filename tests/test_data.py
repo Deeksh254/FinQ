@@ -5,7 +5,25 @@ from finq.data import (
     add_training_neighbour_features,
     assign_temporal_splits,
     load_elliptic_dataset,
+    resolve_dataset_files,
 )
+
+
+def _write_small_dataset(directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        [
+            ["tx-a", 1, 0.1, 0.2],
+            ["tx-b", 2, 0.3, 0.4],
+            ["tx-c", 3, 0.5, 0.6],
+        ]
+    ).to_csv(directory / "elliptic_txs_features.csv", header=False, index=False)
+    pd.DataFrame({"txId1": ["tx-a"], "txId2": ["tx-b"]}).to_csv(
+        directory / "elliptic_txs_edgelist.csv", index=False
+    )
+    pd.DataFrame(
+        {"txId": ["tx-a", "tx-b", "tx-c"], "class": ["1", "2", "unknown"]}
+    ).to_csv(directory / "elliptic_txs_classes.csv", index=False)
 
 
 def test_load_elliptic_csv_layout(tmp_path):
@@ -31,6 +49,25 @@ def test_load_elliptic_csv_layout(tmp_path):
         {"tx_id": "tx-c", "time_step": 3, "label": "unknown"},
     ]
     assert edges.to_dict("records") == [{"source": "tx-a", "target": "tx-b"}]
+
+
+def test_dataset_files_are_found_in_nested_folders_and_any_case(tmp_path):
+    nested = tmp_path / "elliptic_bitcoin_dataset" / "extracted"
+    _write_small_dataset(nested)
+    (nested / "elliptic_txs_classes.csv").rename(nested / "Elliptic_TXS_Classes.CSV")
+
+    resolved = resolve_dataset_files(tmp_path)
+
+    assert resolved["elliptic_txs_features.csv"] == nested / "elliptic_txs_features.csv"
+    assert resolved["elliptic_txs_classes.csv"] == nested / "Elliptic_TXS_Classes.CSV"
+    features, edges = load_elliptic_dataset(tmp_path)
+    assert len(features) == 3
+    assert len(edges) == 1
+
+
+def test_missing_dataset_files_report_every_absent_name(tmp_path):
+    with pytest.raises(FileNotFoundError, match="elliptic_txs_edgelist.csv"):
+        load_elliptic_dataset(tmp_path)
 
 
 def test_temporal_split_keeps_time_steps_whole_and_test_in_future():

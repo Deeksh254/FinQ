@@ -23,14 +23,50 @@ size, not the arbitrary community ID, is used as a model feature.
 ## Data
 
 Obtain the [Elliptic Data Set on Kaggle](https://www.kaggle.com/datasets/ellipticco/elliptic-data-set)
-and put these files in `data/raw/`:
+and put these files anywhere under `data/raw/` (any subfolder works, so the extracted
+Kaggle folder can be dropped in unchanged):
 
 - `elliptic_txs_features.csv` — headerless transaction ID, time step, and numeric features.
 - `elliptic_txs_edgelist.csv` — columns `txId1`, `txId2`.
 - `elliptic_txs_classes.csv` — columns `txId`, `class` (`1`/`illicit`, `2`/`licit`, or `unknown`).
 
-The dataset is not included in this repository. The loader fails explicitly if
-files or expected columns are missing or inconsistent.
+The dataset is not included in this repository. The web page and the loader search
+the configured dataset folder recursively and match file names case-insensitively,
+so the Kaggle `elliptic_bitcoin_dataset/` folder can stay as downloaded. You can
+also upload each of the three CSVs from the web page's **Dataset** tab; they are
+saved into the dataset folder above and analysed right away.
+
+The loader fails explicitly if files or expected columns are missing or inconsistent.
+
+## Web page
+
+`streamlit run src/finq/web.py` opens a three-tab page; the colours and fonts live
+in `.streamlit/config.toml`.
+
+- **1 · Dataset** — one upload slot per required CSV, labelled by the role it plays
+  (*Transaction features*, *Payment edges*, *Labels*), so a file cannot be silently
+  skipped for having an unexpected name. Uploads are written under their canonical
+  names into the dataset folder from the sidebar. As soon as all three files exist,
+  the page reads them and shows the dataset's own output:
+  - transactions, transfers, time steps, illicit count and illicit share;
+  - class balance and labelled activity per time step;
+  - the exact train / validation / test transaction counts and time-step ranges the
+    models will use, computed with the same split code the pipeline runs;
+  - the most connected transactions, straight from the edge list.
+
+  Reading a large dataset takes a few seconds; the analysis is cached until a file
+  changes.
+- **2 · Run experiment** — the run plan (dataset state, step and SHAP plan, Neo4j
+  password), a plain-language list of blockers when something is missing, and the
+  same pipeline as the command line. Results appear inline as soon as a run finishes.
+- **3 · Results** — metric cards for baseline versus graph-augmented PR-AUC and F1, a
+  model comparison chart, the Markdown report, the SHAP plot, and a download for every
+  generated file.
+
+The sidebar holds the dataset and results folders, the Neo4j connection (read from
+`.env` when present), and the **Speed** controls. The run button stays disabled until
+the three CSV files and the Neo4j password are supplied, and the page states which of
+them is still missing.
 
 ## Run locally (Windows PowerShell)
 
@@ -46,12 +82,26 @@ docker compose up -d
 streamlit run src/finq/web.py --server.address 127.0.0.1
 ```
 
-Open `http://localhost:8501` in your browser. The server is bound to the local
-machine rather than exposed on the network. The page checks for the three
-dataset files, accepts the Neo4j connection settings, runs the same pipeline as
-the command-line interface, and displays/downloads the metrics, report, and
-SHAP outputs. Keep Neo4j running while the experiment runs. To run without the
-web page, use `python -m finq.cli --data-dir data/raw --output-dir outputs`.
+Open `http://localhost:8501` in your browser; the server is bound to the local machine
+rather than exposed on the network. Keep Neo4j running while the experiment runs. To
+run without the web page, use
+`python -m finq.cli --data-dir data/raw --output-dir outputs`.
+
+A full run is dominated by the Neo4j snapshot loop and model training, so trial runs can
+be shortened without changing the temporal split or leakage rules:
+
+```powershell
+python -m finq.cli --data-dir data/raw --output-dir outputs --max-time-steps 20 --shap-sample 200
+```
+
+- `--max-time-steps N` keeps only the earliest N time steps (the split still uses whole,
+  chronologically ordered steps).
+- `graph_features.csv` is reused when a fingerprint of the graph inputs and settings
+  matches the cached `graph_features.key`, which skips Neo4j entirely; `--no-cache`
+  forces recomputation.
+- `--shap-sample N` sets how many future test rows SHAP explains; `0` explains every row.
+
+The web page exposes the same three controls in the sidebar under **Speed**.
 
 The Neo4j container installs the Graph Data Science plugin. Configure a remote
 database with `NEO4J_URI`, `NEO4J_USER`, and `NEO4J_PASSWORD` environment
@@ -80,6 +130,22 @@ the returned namespace with `:param dataset_id => '...'`. Run the remaining
 queries and save genuine screenshots in `screenshots/`. Include the screenshots alongside
 `outputs/results.md` when sharing the experiment. No metrics or screenshots are
 checked in because they must be generated from the actual dataset and database.
+
+## Troubleshooting
+
+- **`ModuleNotFoundError: No module named 'finq'`** — the package is not installed in
+  the active environment. Run `python -m pip install -e .` from the repository root,
+  or start Streamlit with `PYTHONPATH=src` on the command line.
+- **The run button stays disabled** — the page names the blocker above the button:
+  missing CSV files, or an empty Neo4j password. Each upload slot accepts exactly one
+  of the three known files.
+- **The Results tab is empty** — no run has finished in the configured results folder.
+  Run the experiment, or point the results folder at an earlier run.
+- **Neo4j connection refused** — start it with `docker compose up -d` from the
+  repository root and check that `NEO4J_PASSWORD` matches the value the container was
+  started with.
+- **Uploads land in the wrong place** — they are written into the dataset folder shown
+  in the sidebar, under the canonical file name.
 
 ## Tests
 

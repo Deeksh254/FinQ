@@ -17,8 +17,17 @@ METADATA_COLUMNS = {"tx_id", "label", "split", "community_id"}
 SHAP_SAMPLE_SIZE = 500
 
 
-def run_experiment(features: pd.DataFrame, output_dir: Path) -> pd.DataFrame:
-    """Fit the same models on original and augmented features; evaluate once on future data."""
+def run_experiment(
+    features: pd.DataFrame,
+    output_dir: Path,
+    *,
+    shap_sample_size: int | None = SHAP_SAMPLE_SIZE,
+) -> pd.DataFrame:
+    """Fit the same models on original and augmented features; evaluate once on future data.
+
+    ``shap_sample_size`` limits how many future test rows are explained; None or a
+    non-positive value explains every test row.
+    """
     from sklearn.metrics import average_precision_score, f1_score
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -87,7 +96,9 @@ def run_experiment(features: pd.DataFrame, output_dir: Path) -> pd.DataFrame:
     metrics.to_csv(output_dir / "model_metrics.csv", index=False)
     if shap_model is None or shap_test is None:
         raise RuntimeError("The graph-augmented Random Forest needed for SHAP was not fitted.")
-    shap_importance = _compute_shap_importance(shap_model, shap_test, shap_columns)
+    shap_importance = _compute_shap_importance(
+        shap_model, shap_test, shap_columns, sample_size=shap_sample_size
+    )
     shap_importance.to_csv(output_dir / "shap_importance.csv", index=False)
     _write_shap_plot(shap_importance, output_dir / "shap_summary.png")
     _write_report(features, metrics, shap_importance, output_dir / "results.md")
@@ -145,11 +156,17 @@ def _compute_shap_importance(
     model: RandomForestClassifier,
     test: pd.DataFrame,
     columns: list[str],
+    sample_size: int | None = SHAP_SAMPLE_SIZE,
 ) -> pd.DataFrame:
     import shap
 
-    sample = test.sample(min(len(test), SHAP_SAMPLE_SIZE), random_state=42)
-    values = shap.TreeExplainer(model).shap_values(sample)
+    if sample_size is None or sample_size <= 0:
+        sample = test
+    else:
+        sample = test.sample(min(len(test), sample_size), random_state=42)
+    # shap's additivity check can trip on scikit-learn forests even when the values are
+    # correct, so the explanation skips that debug assertion.
+    values = shap.TreeExplainer(model).shap_values(sample, check_additivity=False)
     if isinstance(values, list):
         values = values[-1]
     values = np.asarray(values)

@@ -24,17 +24,63 @@ LABEL_MAP = {
     "licit": "licit",
     "unknown": "unknown",
 }
+DATA_FILENAMES = (
+    "elliptic_txs_features.csv",
+    "elliptic_txs_edgelist.csv",
+    "elliptic_txs_classes.csv",
+)
+
+
+def resolve_dataset_files(data_dir: Path) -> dict[str, Path | None]:
+    """Locate each required CSV, searching ``data_dir`` recursively and case-insensitively.
+
+    The Elliptic download usually keeps the three files inside a folder such as
+    ``elliptic_bitcoin_dataset/``, so an exact-name lookup in the chosen folder is not
+    enough. Every required name maps to the first matching file, or ``None``.
+    """
+    resolved: dict[str, Path | None] = {}
+    for name in DATA_FILENAMES:
+        direct = data_dir / name
+        if direct.is_file():
+            resolved[name] = direct
+            continue
+        match: Path | None = None
+        if data_dir.is_dir():
+            match = next(
+                (
+                    candidate
+                    for candidate in sorted(data_dir.rglob("*"))
+                    if candidate.is_file() and candidate.name.lower() == name.lower()
+                ),
+                None,
+            )
+        resolved[name] = match
+    return resolved
 
 
 def load_elliptic_dataset(data_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Load the three canonical Elliptic CSV files and validate their keys."""
-    feature_path = data_dir / "elliptic_txs_features.csv"
-    edge_path = data_dir / "elliptic_txs_edgelist.csv"
-    class_path = data_dir / "elliptic_txs_classes.csv"
-    for path in (feature_path, edge_path, class_path):
-        if not path.is_file():
-            raise FileNotFoundError(f"Required Elliptic input not found: {path}")
+    resolved = resolve_dataset_files(data_dir)
+    missing = [name for name, path in resolved.items() if path is None]
+    if missing:
+        raise FileNotFoundError(
+            f"Required Elliptic input not found in {data_dir}: {', '.join(missing)}. "
+            "Place the CSV files in that folder (any subfolder is searched) or upload "
+            "them on the FinQ web page."
+        )
+    feature_path = resolved[DATA_FILENAMES[0]]
+    edge_path = resolved[DATA_FILENAMES[1]]
+    class_path = resolved[DATA_FILENAMES[2]]
+    assert feature_path and edge_path and class_path
+    return read_elliptic_files(feature_path, edge_path, class_path)
 
+
+def read_elliptic_files(
+    feature_path: Path,
+    edge_path: Path,
+    class_path: Path,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Read the three Elliptic CSVs from explicit paths and validate their keys."""
     raw_features = pd.read_csv(feature_path, header=None, dtype={0: str})
     if raw_features.shape[1] < 3:
         raise ValueError("The feature CSV must contain tx_id, time_step, and features.")
@@ -112,6 +158,23 @@ def assign_temporal_splits(
         default="test",
     )
     return assigned
+
+
+def limit_time_steps(features: pd.DataFrame, max_time_steps: int | None) -> pd.DataFrame:
+    """Keep only the earliest ``max_time_steps`` time steps; None keeps every step."""
+    if max_time_steps is None:
+        return features
+    if max_time_steps < 3:
+        raise ValueError(
+            "max_time_steps must be at least three so the temporal split can form "
+            "train, validation, and test partitions."
+        )
+    steps = np.sort(features["time_step"].unique())
+    if max_time_steps >= len(steps):
+        return features
+    return features.loc[
+        features["time_step"].isin(set(steps[:max_time_steps]))
+    ].reset_index(drop=True)
 
 
 def add_training_neighbour_features(
