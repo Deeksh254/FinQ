@@ -1,22 +1,43 @@
-"""Local Streamlit interface for running and reviewing the FinQ experiment."""
+"""Local Streamlit interface for exploring the dataset and running the FinQ experiment."""
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import streamlit as st
 from neo4j.exceptions import DriverError, Neo4jError
 
 from finq.cli import run_pipeline
-from finq.data import DATA_FILENAMES, resolve_dataset_files
+from finq.data import (
+    DATA_FILENAMES,
+    assign_temporal_splits,
+    read_elliptic_files,
+    resolve_dataset_files,
+)
 from finq.experiment import SHAP_SAMPLE_SIZE
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE = PROJECT_ROOT / ".env"
 DEFAULT_DATA_DIR = PROJECT_ROOT / "data" / "raw"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "outputs"
+CLASS_ORDER = ("illicit", "licit", "unknown")
+FILE_GUIDES = {
+    DATA_FILENAMES[0]: (
+        "Transaction features",
+        "Headerless CSV: transaction ID, time step, then the numeric features.",
+    ),
+    DATA_FILENAMES[1]: (
+        "Payment edges",
+        "Columns txId1 and txId2 — which transaction funded which.",
+    ),
+    DATA_FILENAMES[2]: (
+        "Labels",
+        "Columns txId and class (illicit, licit or unknown).",
+    ),
+}
 RESULT_FILES = (
     "model_metrics.csv",
     "shap_importance.csv",
@@ -24,11 +45,58 @@ RESULT_FILES = (
     "results.md",
     "temporal_assignments.csv",
     "graph_features.csv",
+    "model_features.csv",
 )
+
+STYLES = """
+<style>
+.block-container { padding-top: 1.4rem; padding-bottom: 3rem; max-width: 1200px; }
+.finq-hero {
+  background:
+    radial-gradient(circle at 10% 15%, rgba(99, 102, 241, .55), transparent 55%),
+    linear-gradient(120deg, #0b1224 0%, #17224a 55%, #312e81 100%);
+  border-radius: 22px;
+  padding: 2rem 2.2rem 1.8rem;
+  color: #f8fafc;
+  margin-bottom: 1.5rem;
+  box-shadow: 0 24px 48px -32px rgba(15, 23, 42, .85);
+}
+.finq-hero__eyebrow {
+  letter-spacing: .18em; text-transform: uppercase;
+  font-size: .72rem; font-weight: 700; color: #a5b4fc;
+}
+.finq-hero h1 { font-size: 2rem; line-height: 1.2; margin: .4rem 0 .55rem; color: #ffffff; }
+.finq-hero p { color: #cbd5f5; max-width: 64ch; margin: 0 0 1rem; font-size: .98rem; }
+.finq-pills { display: flex; flex-wrap: wrap; gap: .45rem; }
+.finq-pills span {
+  background: rgba(148, 163, 255, .16);
+  border: 1px solid rgba(165, 180, 252, .35);
+  color: #e0e7ff; font-size: .75rem; font-weight: 600;
+  padding: .22rem .68rem; border-radius: 999px;
+}
+[data-testid="stMetric"] {
+  background: #ffffff;
+  border: 1px solid #e6e8f2;
+  border-radius: 16px;
+  padding: .85rem 1rem;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, .05);
+}
+[data-testid="stMetricLabel"] p { font-size: .8rem; color: #5b6478; font-weight: 600; }
+[data-testid="stMetricValue"] { font-size: 1.5rem; color: #101528; }
+[data-testid="stSidebar"] { background: #f6f7fc; border-right: 1px solid #e6e8f2; }
+[data-testid="stSidebar"] h3 {
+  font-size: .8rem; letter-spacing: .09em; text-transform: uppercase; color: #5b6478;
+}
+[data-testid="stFileUploaderDropzone"] { background: #fbfbff; }
+footer { visibility: hidden; }
+</style>
+"""
 
 st.set_page_config(
     page_title="FinQ | Transaction Intelligence",
+    page_icon="🛰️",
     layout="wide",
+    initial_sidebar_state="expanded",
 )
 
 
@@ -47,27 +115,111 @@ def _env_setting(name: str, default: str = "") -> str:
     return default
 
 
-def _store_uploads(uploads: list[object], data_dir: Path) -> list[str]:
-    """Save uploaded CSVs under their canonical names so the pipeline can read them."""
-    saved: list[str] = []
-    data_dir.mkdir(parents=True, exist_ok=True)
-    for upload in uploads:
-        uploaded_name = Path(getattr(upload, "name", "")).name
-        canonical = next(
-            (name for name in DATA_FILENAMES if name.lower() == uploaded_name.lower()),
-            None,
+def _as_path(text: str, fallback: Path) -> Path:
+    """Turn a typed folder into a path, resolving relative entries in the project."""
+    raw = text.strip() or str(fallback)
+    path = Path(os.path.expandvars(raw)).expanduser()
+    if not path.is_absolute():
+        path = (PROJECT_ROOT / path).resolve()
+    return path
+
+
+def _flash(message: str) -> None:
+    st.session_state.setdefault("flash", []).append(message)
+
+
+def _show_flash() -> None:
+    for message in st.session_state.pop("flash", []):
+        st.success(message)
+
+
+def _apply_upload(upload: Any, name: str, data_dir: Path) -> bool:
+    """Save an uploaded CSV under its canonical name; True when it changed."""
+    payload = upload.getvalue()
+    signature = (Path(getattr(upload, "name", "")).name, len(payload))
+    if st.session_state.get(f"applied::{name}") == signature:
+        return False
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        (data_dir / name).write_bytes(payload)
+    except OSError as error:
+        st.error(f"Could not save {name} into `{data_dir}`: {error}")
+        return False
+    st.session_state[f"applied::{name}"] = signature
+    _flash(f"Saved {signature[0]} as {name}.")
+    return True
+
+
+@st.cache_data(show_spinner=False, max_entries=3)
+def _analyse_dataset(paths: tuple[str, str, str]) -> dict[str, Any]:
+    """Summarise a dataset: counts, class balance, activity timeline, and split."""
+    features, edges = read_elliptic_files(*(Path(path) for path in paths))
+    counts = features["label"].value_counts()
+    illicit = int(counts.get("illicit", 0))
+    licit = int(counts.get("licit", 0))
+    unknown = int(counts.get("unknown", 0))
+    class_frame = pd.DataFrame(
+        {
+            "Class": [name.title() for name in CLASS_ORDER],
+            "Transactions": [illicit, licit, unknown],
+        }
+    )
+
+    labelled = features.loc[features["label"].isin(["illicit", "licit"])]
+    if labelled.empty:
+        timeline = pd.DataFrame({"Time step": [], "Illicit": [], "Licit": []})
+    else:
+        timeline = (
+            labelled.assign(
+                Illicit=labelled["label"].eq("illicit").astype(int),
+                Licit=labelled["label"].eq("licit").astype(int),
+            )
+            .groupby("time_step", as_index=False)[["Illicit", "Licit"]]
+            .sum()
+            .rename(columns={"time_step": "Time step"})
         )
-        if canonical is None:
-            saved.append(f"ignored {uploaded_name} (unexpected file name)")
+
+    steps = features["time_step"]
+    activity = pd.concat([edges["source"], edges["target"]]).value_counts().head(10)
+    analysis: dict[str, Any] = {
+        "transactions": len(features),
+        "transfers": len(edges),
+        "time_steps": int(steps.nunique()),
+        "first_step": int(steps.min()),
+        "last_step": int(steps.max()),
+        "illicit": illicit,
+        "licit": licit,
+        "unknown": unknown,
+        "class_frame": class_frame,
+        "timeline": timeline,
+        "split_frame": None,
+        "split_note": None,
+        "busiest": pd.DataFrame(
+            {"Transaction": activity.index, "Transfers": activity.to_numpy()}
+        ),
+    }
+
+    try:
+        assigned = assign_temporal_splits(features)
+    except ValueError as error:
+        analysis["split_note"] = str(error)
+        return analysis
+    rows: list[dict[str, Any]] = []
+    for split_name in ("train", "validation", "test"):
+        part = assigned.loc[assigned["split"] == split_name]
+        if part.empty:
             continue
-        payload = upload.getvalue()  # type: ignore[attr-defined]
-        target = data_dir / canonical
-        if target.is_file() and target.stat().st_size == len(payload):
-            saved.append(f"{canonical} already up to date")
-            continue
-        target.write_bytes(payload)
-        saved.append(f"saved {canonical}")
-    return saved
+        rows.append(
+            {
+                "Split": split_name.title(),
+                "Transactions": len(part),
+                "Time steps": int(part["time_step"].nunique()),
+                "First step": int(part["time_step"].min()),
+                "Last step": int(part["time_step"].max()),
+            }
+        )
+    analysis["split_frame"] = pd.DataFrame(rows)
+    return analysis
 
 
 def _metric_value(
@@ -96,7 +248,7 @@ def _show_metric_cards(metrics: pd.DataFrame) -> None:
             None if baseline_auc is None or graph_auc is None else graph_auc - baseline_auc
         )
         delta_f1 = None if baseline_f1 is None or graph_f1 is None else graph_f1 - baseline_f1
-        st.markdown(f"**{str(model).replace('_', ' ')}**")
+        st.markdown(f"**{str(model).replace('_', ' ').title()}**")
         cards = (
             ("PR-AUC · baseline", baseline_auc, None),
             ("PR-AUC · graph-augmented", graph_auc, delta_auc),
@@ -120,7 +272,7 @@ def _show_model_chart(metrics: pd.DataFrame) -> None:
         return
     frame = metrics.assign(
         Model=(
-            metrics["model"].astype(str).str.replace("_", " ", regex=False)
+            metrics["model"].astype(str).str.replace("_", " ", regex=False).str.title()
             + " · "
             + metrics["feature_set"].astype(str).str.replace("_", " ", regex=False)
         )
@@ -133,7 +285,7 @@ def _show_model_chart(metrics: pd.DataFrame) -> None:
         {"pr_auc_illicit": "PR-AUC", "f1_illicit": "F1"}
     )
     try:
-        st.bar_chart(frame, x="Model", y="Score", color="Metric")
+        st.bar_chart(frame, x="Model", y="Score", color="Metric", height=320)
     except TypeError:  # older Streamlit builds without the color argument
         st.bar_chart(frame.pivot(index="Model", columns="Metric", values="Score"))
 
@@ -144,15 +296,16 @@ def _show_results(output_dir: Path) -> None:
     report_path = output_dir / "results.md"
     if not any(path.is_file() for path in (metrics_path, shap_path, report_path)):
         st.info(
-            f"No results found in `{output_dir}` yet. Run the experiment from the "
-            "**Run** tab, or point the results folder at an earlier run."
+            "No finished run yet. Give the page a dataset in the **Dataset** tab, then "
+            "run the experiment — the metrics, report, and SHAP plot land here."
         )
         return
 
     if metrics_path.is_file():
         metrics = pd.read_csv(metrics_path)
-        st.subheader("Future test results")
+        st.markdown("#### Future test results")
         _show_metric_cards(metrics)
+        st.markdown("###### Model comparison")
         _show_model_chart(metrics)
         formatters = {
             column: spec
@@ -176,14 +329,15 @@ def _show_results(output_dir: Path) -> None:
             st.markdown(report_path.read_text(encoding="utf-8"))
 
     if shap_path.is_file():
-        st.subheader("SHAP feature importance")
+        st.markdown("#### SHAP feature importance")
         st.image(str(shap_path))
 
     with st.expander("Download generated files"):
-        for filename in RESULT_FILES:
+        columns = st.columns(2)
+        for index, filename in enumerate(RESULT_FILES):
             path = output_dir / filename
             if path.is_file():
-                st.download_button(
+                columns[index % 2].download_button(
                     f"Download {filename}",
                     data=path.read_bytes(),
                     file_name=filename,
@@ -191,52 +345,152 @@ def _show_results(output_dir: Path) -> None:
                 )
 
 
-def main() -> None:
-    st.title("FinQ Transaction Intelligence")
-    st.write(
-        "Run the temporal illicit-transaction experiment locally and compare "
-        "classifiers with original versus graph-derived features."
+def _render_dataset_card(name: str, found: Path | None, data_dir: Path) -> bool:
+    """Show one required file with its status and an upload slot."""
+    label, description = FILE_GUIDES[name]
+    changed = False
+    with st.container(border=True):
+        st.markdown(f"**{label}**")
+        st.caption(description)
+        if found is None:
+            st.markdown(f":red[**Missing**] · `{name}`")
+        else:
+            size_mb = found.stat().st_size / 1_000_000
+            st.markdown(f":green[**Ready**] · `{found.name}` · {size_mb:.2f} MB")
+        upload = st.file_uploader(
+            label,
+            type=["csv"],
+            key=f"upload::{name}",
+            label_visibility="collapsed",
+        )
+        if upload is not None:
+            changed = _apply_upload(upload, name, data_dir) or changed
+    return changed
+
+
+def _render_analysis(analysis: dict[str, Any], data_dir: Path) -> None:
+    """Show what the supplied dataset contains and how it will be split."""
+    total = analysis["transactions"]
+    illicit = analysis["illicit"]
+    st.markdown("#### Dataset at a glance")
+    cards = st.columns(5)
+    cards[0].metric("Transactions", f"{total:,}")
+    cards[1].metric("Transfers", f"{analysis['transfers']:,}")
+    cards[2].metric(
+        "Time steps",
+        f"{analysis['time_steps']:,}",
+        help=f"Steps {analysis['first_step']}–{analysis['last_step']}",
     )
-    st.info(
-        "This project uses classical machine learning and Neo4j graph analytics. "
-        "It does not use quantum computing."
+    cards[3].metric("Illicit", f"{illicit:,}")
+    cards[4].metric(
+        "Illicit share",
+        f"{(illicit / total * 100) if total else 0:.2f}%",
+        help=f"{analysis['unknown']:,} transactions are unlabelled and are excluded "
+        "from training and scoring.",
+    )
+    st.caption(
+        f"Read from `{data_dir}`. Unlabelled transactions stay in the graph but never "
+        "reach a model."
     )
 
+    balance_column, timeline_column = st.columns((2, 3))
+    with balance_column, st.container(border=True):
+        st.markdown("**Class balance**")
+        st.bar_chart(
+            analysis["class_frame"],
+            x="Class",
+            y="Transactions",
+            color="#4f46e5",
+            height=280,
+        )
+    with timeline_column, st.container(border=True):
+        st.markdown("**Labelled activity over time**")
+        if analysis["timeline"].empty:
+            st.caption("This dataset has no labelled transactions to chart.")
+        else:
+            st.area_chart(
+                analysis["timeline"],
+                x="Time step",
+                y=["Illicit", "Licit"],
+                color=["#dc2626", "#0284c7"],
+                height=280,
+            )
+
+    st.markdown("#### The temporal split this run uses")
+    st.caption(
+        "Whole, chronologically ordered time steps: 70% train, 15% validation, "
+        "15% future test. Test steps never fit a model or tune its threshold."
+    )
+    if analysis["split_frame"] is None:
+        st.warning(analysis["split_note"])
+        return
+    split_frame: pd.DataFrame = analysis["split_frame"]
+    split_cards = st.columns(len(split_frame))
+    for column, (_, row) in zip(split_cards, split_frame.iterrows()):
+        column.metric(f"{row['Split']} transactions", f"{int(row['Transactions']):,}")
+    st.caption(
+        "Time-step ranges — "
+        + " · ".join(
+            f"{row['Split']} {int(row['First step'])}–{int(row['Last step'])} "
+            f"({int(row['Time steps'])} steps)"
+            for _, row in split_frame.iterrows()
+        )
+    )
+    with st.expander("Most connected transactions"):
+        st.dataframe(analysis["busiest"], hide_index=True)
+
+
+def main() -> None:
+    st.markdown(STYLES, unsafe_allow_html=True)
+    st.markdown(
+        """
+        <div class="finq-hero">
+          <div class="finq-hero__eyebrow">Temporal graph analytics</div>
+          <h1>FinQ · Illicit transaction intelligence</h1>
+          <p>Give FinQ the Elliptic dataset and it reads it immediately: transaction
+          and transfer counts, class balance, activity across time, and the exact
+          train / validation / test steps the models use. The graph-augmented
+          experiment then runs on top of the same leakage-free split.</p>
+          <div class="finq-pills">
+            <span>Chronological splits</span><span>Neo4j GDS</span>
+            <span>PR-AUC &amp; F1</span><span>SHAP explanations</span>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    _show_flash()
+
     with st.sidebar:
-        st.header("Run configuration")
-        data_dir_text = st.text_input("Dataset folder", value=str(DEFAULT_DATA_DIR))
-        data_dir = Path(os.path.expandvars(data_dir_text.strip())).expanduser()
-        output_dir = Path(
-            st.text_input("Results folder", value=str(DEFAULT_OUTPUT_DIR))
-        ).expanduser()
-        st.caption(
-            "Point this at the folder that holds your Elliptic CSV files. Subfolders "
-            "are searched automatically, so the Kaggle download folder works as is."
-        )
-        uploads = st.file_uploader(
-            "Or upload the CSV files",
-            type=["csv"],
-            accept_multiple_files=True,
-            help=(
-                "Select elliptic_txs_features.csv, elliptic_txs_edgelist.csv and "
-                "elliptic_txs_classes.csv. They are stored in the dataset folder above."
+        st.markdown("### Data source")
+        data_dir = _as_path(
+            st.text_input(
+                "Dataset folder",
+                value=str(DEFAULT_DATA_DIR),
+                help="Folder searched for the three CSVs. Subfolders are included.",
             ),
+            DEFAULT_DATA_DIR,
         )
-        st.caption("Start Neo4j with `docker compose up -d` before running the pipeline.")
+        output_dir = _as_path(
+            st.text_input("Results folder", value=str(DEFAULT_OUTPUT_DIR)),
+            DEFAULT_OUTPUT_DIR,
+        )
+        st.caption(
+            "The Kaggle download works as-is: subfolders are searched and file names "
+            "match in any case."
+        )
+        st.divider()
+        st.markdown("### Neo4j connection")
         neo4j_uri = st.text_input(
-            "Neo4j URI",
-            value=_env_setting("NEO4J_URI", "bolt://localhost:7687"),
+            "Neo4j URI", value=_env_setting("NEO4J_URI", "bolt://localhost:7687")
         )
-        neo4j_user = st.text_input(
-            "Neo4j username",
-            value=_env_setting("NEO4J_USER", "neo4j"),
-        )
+        neo4j_user = st.text_input("Neo4j username", value=_env_setting("NEO4J_USER", "neo4j"))
         neo4j_password = st.text_input(
-            "Neo4j password",
-            value=_env_setting("NEO4J_PASSWORD"),
-            type="password",
+            "Neo4j password", value=_env_setting("NEO4J_PASSWORD"), type="password"
         )
-        st.header("Speed")
+        st.caption("Needed for the graph features. Start it with `docker compose up -d`.")
+        st.divider()
+        st.markdown("### Speed")
         max_time_steps = st.number_input(
             "Maximum time steps",
             min_value=0,
@@ -254,71 +508,92 @@ def main() -> None:
         use_cache = st.checkbox(
             "Reuse cached graph features",
             value=True,
-            help=(
-                "Skip Neo4j when graph_features.csv was produced from the same "
-                "dataset and settings."
-            ),
+            help="Skip Neo4j when graph_features.csv matches this dataset and settings.",
         )
+        st.divider()
+        st.caption("FinQ · classical ML + Neo4j graph analytics, no quantum computing.")
 
-    if uploads:
-        for message in _store_uploads(uploads, data_dir):
-            st.sidebar.success(message)
+    dataset_tab, run_tab, results_tab = st.tabs(
+        ["1 · Dataset", "2 · Run experiment", "3 · Results"]
+    )
 
-    run_tab, results_tab = st.tabs(["Run", "Results"])
-
-    with run_tab:
-        st.subheader("Dataset status")
+    with dataset_tab:
+        st.markdown("#### The three Elliptic CSV files")
+        st.caption(
+            "Upload them below, or put them in the dataset folder in the sidebar. "
+            "Each file has one job, so FinQ knows exactly what it is reading."
+        )
         dataset_files = resolve_dataset_files(data_dir)
-        missing = [name for name in DATA_FILENAMES if dataset_files[name] is None]
+        changed = False
+        for column, name in zip(st.columns(3), DATA_FILENAMES):
+            with column:
+                changed = _render_dataset_card(name, dataset_files[name], data_dir) or changed
+        if changed:
+            st.rerun()
 
+        missing = [name for name in DATA_FILENAMES if dataset_files[name] is None]
+        st.write("")
         if not data_dir.is_dir():
-            st.error(f"Dataset folder `{data_dir}` does not exist.")
-        st.dataframe(
-            pd.DataFrame(
-                [
-                    {
-                        "File": name,
-                        "Status": "found" if dataset_files[name] else "missing",
-                        "Location": str(dataset_files[name]) if dataset_files[name] else "—",
-                        "Size (MB)": (
-                            round(dataset_files[name].stat().st_size / 1_000_000, 2)
-                            if dataset_files[name]
-                            else None
-                        ),
-                    }
-                    for name in DATA_FILENAMES
-                ]
-            ),
-            hide_index=True,
-        )
-        if not missing:
-            st.success(
-                f"All {len(DATA_FILENAMES)} required CSV files found under `{data_dir}`."
+            st.error(
+                f"`{data_dir}` does not exist. Create it, point the sidebar at the folder "
+                "that holds your CSVs, or upload the files above."
+            )
+        elif missing:
+            st.info(
+                "Still needed: " + ", ".join(f"`{name}`" for name in missing) + "."
             )
         else:
-            st.error(f"Missing dataset files under `{data_dir}`: {', '.join(missing)}")
-            st.caption(
-                "Put the Elliptic CSV files in that folder (any subfolder is fine), paste "
-                "the folder that contains them above, or upload them in the sidebar."
+            analysis = _analyse_dataset(
+                tuple(str(dataset_files[name]) for name in DATA_FILENAMES)
             )
+            st.divider()
+            _render_analysis(analysis, data_dir)
 
+    with run_tab:
+        st.markdown("#### Run the graph-augmented experiment")
+        st.caption(
+            "Temporal split → Neo4j snapshot per time step → Logistic Regression and "
+            "Random Forest with and without graph features → SHAP on the best forest. "
+            "The graph stage is the slow part; cache it or cap the time steps."
+        )
+        dataset_files = resolve_dataset_files(data_dir)
+        missing = [name for name in DATA_FILENAMES if dataset_files[name] is None]
         blockers: list[str] = []
         if missing:
             blockers.append("dataset files are missing")
         if not neo4j_password:
             blockers.append("the Neo4j password is empty")
+
+        steps_plan = "all time steps" if not max_time_steps else f"{int(max_time_steps)} steps"
+        shap_plan = "every test row" if not shap_sample else f"{int(shap_sample)} test rows"
+        plan = st.columns(3)
+        plan[0].metric("Dataset", "ready" if not missing else "incomplete")
+        plan[1].metric("Plan", steps_plan, help=f"SHAP explains {shap_plan}.")
+        plan[2].metric("Neo4j password", "set" if neo4j_password else "missing")
+
+        cache_key_path = output_dir / "graph_features.key"
+        if use_cache and cache_key_path.is_file():
+            st.info(
+                "Cached graph features are present in the results folder. The run reuses "
+                "them when they match this dataset and its speed settings."
+            )
         if blockers:
             st.warning(
                 "The experiment cannot run yet because "
                 + " and ".join(blockers)
-                + ". Fix that above/in the sidebar to enable the button."
+                + ". Upload the missing CSVs in the **Dataset** tab, or set the Neo4j "
+                "password in the sidebar."
             )
 
-        if st.button("Run experiment", type="primary", disabled=bool(blockers)):
+        if st.button(
+            "Run full experiment",
+            type="primary",
+            disabled=bool(blockers),
+        ):
             try:
                 with st.spinner(
-                    "Running temporal data preparation, Neo4j graph analytics, model training, and SHAP. "
-                    "This may take several minutes."
+                    "Preparing data, computing Neo4j graph features, training models, "
+                    "and explaining them. Several minutes is normal on the full dataset."
                 ):
                     run_pipeline(
                         data_dir,
@@ -330,10 +605,6 @@ def main() -> None:
                         shap_sample_size=int(shap_sample) or None,
                         use_cache=use_cache,
                     )
-                st.success(
-                    f"Experiment completed. Results saved to `{output_dir}`. "
-                    "Open the **Results** tab to review them."
-                )
             except (
                 DriverError,
                 FileNotFoundError,
@@ -344,6 +615,10 @@ def main() -> None:
                 ValueError,
             ) as error:
                 st.error(f"Experiment failed: {error}")
+            else:
+                st.success("Experiment completed — results are below and in the Results tab.")
+                st.divider()
+                _show_results(output_dir)
 
     with results_tab:
         _show_results(output_dir)

@@ -33,8 +33,8 @@ Kaggle folder can be dropped in unchanged):
 The dataset is not included in this repository. The web page and the loader search
 the configured dataset folder recursively and match file names case-insensitively,
 so the Kaggle `elliptic_bitcoin_dataset/` folder can stay as downloaded. You can
-also upload the three CSVs from the web page sidebar; they are saved into the
-dataset folder above.
+also upload each of the three CSVs from the web page's **Dataset** tab; they are
+saved into the dataset folder above and analysed right away.
 
 The loader fails explicitly if files or expected columns are missing or inconsistent.
 
@@ -53,13 +53,22 @@ streamlit run src/finq/web.py --server.address 127.0.0.1
 ```
 
 Open `http://localhost:8501` in your browser. The server is bound to the local
-machine rather than exposed on the network. The page reports which dataset files
-it found and where, accepts the Neo4j connection settings (read from `.env` when
-present), runs the same pipeline as the command-line interface, and
-displays/downloads the metrics, report, and SHAP outputs. A run only becomes
-available once all three CSV files and the Neo4j password are supplied, and the
-page states which of those is still missing. Keep Neo4j running while the experiment runs. To run without the
-web page, use `python -m finq.cli --data-dir data/raw --output-dir outputs`.
+machine rather than exposed on the network. The page has three tabs:
+
+- **Dataset** — one upload slot per required CSV (features, edges, labels), and, as
+  soon as all three exist, the dataset's own numbers: transaction and transfer
+  counts, class balance, labelled activity per time step, and the exact
+  train/validation/test time-step ranges the models will use.
+- **Run experiment** — the run plan, the Neo4j connection settings (read from `.env`
+  when present), and the same pipeline as the command line, with the results shown
+  inline when it finishes.
+- **Results** — metric cards for baseline versus graph-augmented PR-AUC and F1, a
+  model comparison chart, the report, the SHAP plot, and downloads.
+
+The run button stays disabled until the three CSV files and the Neo4j password are
+supplied, and the page states which of those is still missing. Keep Neo4j running
+while the experiment runs. To run without the web page, use
+`python -m finq.cli --data-dir data/raw --output-dir outputs`.
 
 A full run is dominated by the Neo4j snapshot loop and model training, so trial runs can
 be shortened without changing the temporal split or leakage rules:

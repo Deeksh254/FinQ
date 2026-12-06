@@ -72,7 +72,15 @@ def load_elliptic_dataset(data_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
     edge_path = resolved[DATA_FILENAMES[1]]
     class_path = resolved[DATA_FILENAMES[2]]
     assert feature_path and edge_path and class_path
+    return read_elliptic_files(feature_path, edge_path, class_path)
 
+
+def read_elliptic_files(
+    feature_path: Path,
+    edge_path: Path,
+    class_path: Path,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Read the three Elliptic CSVs from explicit paths and validate their keys."""
     raw_features = pd.read_csv(feature_path, header=None, dtype={0: str})
     if raw_features.shape[1] < 3:
         raise ValueError("The feature CSV must contain tx_id, time_step, and features.")
