@@ -23,14 +23,20 @@ size, not the arbitrary community ID, is used as a model feature.
 ## Data
 
 Obtain the [Elliptic Data Set on Kaggle](https://www.kaggle.com/datasets/ellipticco/elliptic-data-set)
-and put these files in `data/raw/`:
+and put these files anywhere under `data/raw/` (any subfolder works, so the extracted
+Kaggle folder can be dropped in unchanged):
 
 - `elliptic_txs_features.csv` — headerless transaction ID, time step, and numeric features.
 - `elliptic_txs_edgelist.csv` — columns `txId1`, `txId2`.
 - `elliptic_txs_classes.csv` — columns `txId`, `class` (`1`/`illicit`, `2`/`licit`, or `unknown`).
 
-The dataset is not included in this repository. The loader fails explicitly if
-files or expected columns are missing or inconsistent.
+The dataset is not included in this repository. The web page and the loader search
+the configured dataset folder recursively and match file names case-insensitively,
+so the Kaggle `elliptic_bitcoin_dataset/` folder can stay as downloaded. You can
+also upload the three CSVs from the web page sidebar; they are saved into the
+dataset folder above.
+
+The loader fails explicitly if files or expected columns are missing or inconsistent.
 
 ## Run locally (Windows PowerShell)
 
@@ -47,11 +53,29 @@ streamlit run src/finq/web.py --server.address 127.0.0.1
 ```
 
 Open `http://localhost:8501` in your browser. The server is bound to the local
-machine rather than exposed on the network. The page checks for the three
-dataset files, accepts the Neo4j connection settings, runs the same pipeline as
-the command-line interface, and displays/downloads the metrics, report, and
-SHAP outputs. Keep Neo4j running while the experiment runs. To run without the
+machine rather than exposed on the network. The page reports which dataset files
+it found and where, accepts the Neo4j connection settings (read from `.env` when
+present), runs the same pipeline as the command-line interface, and
+displays/downloads the metrics, report, and SHAP outputs. A run only becomes
+available once all three CSV files and the Neo4j password are supplied, and the
+page states which of those is still missing. Keep Neo4j running while the experiment runs. To run without the
 web page, use `python -m finq.cli --data-dir data/raw --output-dir outputs`.
+
+A full run is dominated by the Neo4j snapshot loop and model training, so trial runs can
+be shortened without changing the temporal split or leakage rules:
+
+```powershell
+python -m finq.cli --data-dir data/raw --output-dir outputs --max-time-steps 20 --shap-sample 200
+```
+
+- `--max-time-steps N` keeps only the earliest N time steps (the split still uses whole,
+  chronologically ordered steps).
+- `graph_features.csv` is reused when a fingerprint of the graph inputs and settings
+  matches the cached `graph_features.key`, which skips Neo4j entirely; `--no-cache`
+  forces recomputation.
+- `--shap-sample N` sets how many future test rows SHAP explains; `0` explains every row.
+
+The web page exposes the same three controls in the sidebar under **Speed**.
 
 The Neo4j container installs the Graph Data Science plugin. Configure a remote
 database with `NEO4J_URI`, `NEO4J_USER`, and `NEO4J_PASSWORD` environment

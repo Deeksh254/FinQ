@@ -161,7 +161,7 @@ class Neo4jGraphStore:
                         """
                         CALL gds.louvain.stream(
                             $graph_name,
-                            {maxLevels: 10, concurrency: 1, randomSeed: 42}
+                            {maxLevels: 10, concurrency: 1}
                         )
                         YIELD nodeId, communityId
                         WITH gds.util.asNode(nodeId) AS n, communityId
